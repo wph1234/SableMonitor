@@ -1,5 +1,7 @@
 # Sable Monitor
 
+[![build](https://github.com/wph1234/SableMonitor/actions/workflows/build.yml/badge.svg)](https://github.com/wph1234/SableMonitor/actions/workflows/build.yml)
+
 Per-sub-level physics profiling for [Sable](https://github.com/ryanhcode/sable), measured **inside**
 Rapier's Rust step instead of guessed from the outside.
 
@@ -104,6 +106,30 @@ Full build, including the patched native library, is documented step by step in
 
 The prebuilt DLL is a **release attachment only** — it is not committed to this repository
 (see `.gitignore`), because it is a 1.7 MB binary per Sable version.
+
+## Continuous integration
+
+[`.github/workflows/build.yml`](.github/workflows/build.yml) builds everything on every push and
+pull request, and publishes a GitHub release when a `v*` tag is pushed:
+
+| Job | Runner | Produces |
+|---|---|---|
+| `native` | `windows-latest` | clones Sable + Rapier at the pinned revisions, applies `native/patches/*`, vendors the crates, builds `sable_rapier.dll`, uploads it as an artifact |
+| `mod` | `ubuntu-latest` | drops the artifact into `src/main/resources/natives/`, runs `./gradlew build`, uploads the jar; on a `v*` tag it also creates the release with the jar **and** the DLL |
+
+Everything is version-pinned in the workflow's `env:` block (`SABLE_TAG`, `RAPIER_REV`,
+`RUST_TOOLCHAIN`), so bumping Sable is a three-line change:
+
+```yaml
+env:
+  SABLE_TAG: mc1.21.1-2.0.6-neoforge
+  RAPIER_REV: 38e92f117590862481a53df6fc69a5d893e29186
+  RUST_TOOLCHAIN: nightly-2026-01-29
+```
+
+No secrets are needed. The fork of Rapier used for the patch has its own CI
+([branch `sablemonitor/0.32.0-profiling`](https://github.com/wph1234/rapier/tree/sablemonitor/0.32.0-profiling)),
+which builds `rapier3d` with the features Sable uses and runs the attribution unit test.
 
 ## License and attribution
 

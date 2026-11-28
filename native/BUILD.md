@@ -61,6 +61,23 @@ rapier3d = { path = "../../../../../../rapier/crates/rapier3d", features = [
 `profiler` is required for the global stage timings: without it Rapier's `Timer` methods compile to
 no-ops and every number reads zero.
 
+### Alternative: use the published fork
+
+The same changes are published as a branch of the Rapier fork, so you can skip the local checkout and
+the patch entirely:
+
+```toml
+rapier3d = { git = "https://github.com/wph1234/rapier", rev = "1fe2f6f422dd0519b70060c23f00157b9cb95254", features = [
+    "simd-nightly",
+    "parallel",
+    "profiler",
+] }
+```
+
+Trade-off: a `git` dependency needs network access (or a vendored git checkout) on every clean build,
+while the `path` dependency above builds from the local clone. The CI in this repository uses the
+patch, so it works even if the fork is unavailable.
+
 ## 5. Vendor the dependencies
 
 `cargo` normally downloads crates itself. Two options:

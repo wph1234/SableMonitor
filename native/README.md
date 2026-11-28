@@ -119,7 +119,17 @@ rebuild.
 | `tools/vendor.py` | offline dependency vendoring (no cargo network access required) |
 | `tools/notices.py` | regenerates the crate table in `../THIRD-PARTY-NOTICES.md` |
 
+Rapier's side of the change is also published as a branch of the
+[fork](https://github.com/wph1234/rapier/tree/sablemonitor/0.32.0-profiling) (`SABLEMONITOR.md` in
+that branch describes it, and its CI builds `rapier3d` with the features Sable uses). The library
+itself is built by [`.github/workflows/build.yml`](../.github/workflows/build.yml): a `windows-latest`
+job clones Sable and Rapier at the pinned revisions, applies both patches and produces the DLL; a
+`ubuntu-latest` job packages the jar with that DLL, and a `v*` tag publishes both as a release.
+
 ## Releasing the prebuilt library
+
+The workflow in [`.github/workflows/build.yml`](../.github/workflows/build.yml) does this on a `v*`
+tag; to do it by hand:
 
 1. Build it ([BUILD.md](BUILD.md)) and copy `sable_rapier.dll` to
    `src/main/resources/natives/sable_rapier/sable_rapier_x86_64_windows.dll`.

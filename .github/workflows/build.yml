@@ -1,0 +1,134 @@
+name: build
+
+on:
+  push:
+    branches: [master, main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  SABLE_TAG: mc1.21.1-2.0.6-neoforge
+  RAPIER_REV: 38e92f117590862481a53df6fc69a5d893e29186
+  RUST_TOOLCHAIN: nightly-2026-01-29
+  SABLE_RUST_DIR: .native-src/sable/sable_rapier/src/main/rust
+
+jobs:
+  native:
+    name: native library
+    runs-on: windows-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup default $env:RUST_TOOLCHAIN
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .native-src/sable/sable_rapier/src/main/rust/target
+          key: cargo-${{ runner.os }}-${{ env.SABLE_TAG }}-${{ env.RAPIER_REV }}-${{ hashFiles('native/patches/*.patch', 'native/tools/*.py') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ env.SABLE_TAG }}-${{ env.RAPIER_REV }}-
+
+      - name: Check out Sable and Rapier
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The patches are LF; Windows runners default to autocrlf=true, which would CRLF the
+          # cloned trees and make `git apply` reject every hunk.
+          git config --global core.autocrlf false
+          git clone --branch "${SABLE_TAG}" --depth 1 https://github.com/ryanhcode/sable .native-src/sable
+          git clone https://github.com/ryanhcode/rapier .native-src/rapier
+          git -C .native-src/rapier checkout "${RAPIER_REV}"
+
+      - name: Apply patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C .native-src/rapier apply --verbose "$GITHUB_WORKSPACE/native/patches/rapier-profiling.patch"
+          git -C .native-src/sable apply --verbose "$GITHUB_WORKSPACE/native/patches/sable-rapier-profiling.patch"
+
+      - name: Vendor crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python native/tools/vendor.py \
+            "${SABLE_RUST_DIR}/Cargo.lock" \
+            "${SABLE_RUST_DIR}/vendor" 8
+
+      - name: Build native library
+        shell: bash
+        working-directory: .native-src/sable/sable_rapier/src/main/rust
+        run: cargo build --release --lib
+
+      - name: Install into resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src/main/resources/natives/sable_rapier
+          cp "${SABLE_RUST_DIR}/target/release/sable_rapier.dll" \
+             src/main/resources/natives/sable_rapier/sable_rapier_x86_64_windows.dll
+          sha256sum src/main/resources/natives/sable_rapier/sable_rapier_x86_64_windows.dll
+
+      - name: Upload native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-windows-x86_64
+          path: src/main/resources/natives/sable_rapier/sable_rapier_x86_64_windows.dll
+          if-no-files-found: error
+
+  mod:
+    name: mod jar
+    needs: native
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Download native library
+        uses: actions/download-artifact@v4
+        with:
+          name: native-windows-x86_64
+          path: src/main/resources/natives/sable_rapier
+
+      - name: Build
+        run: |
+          chmod +x gradlew
+          ./gradlew build --stacktrace
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: sablemonitor-jar
+          path: build/libs/*.jar
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build/libs/*.jar
+            src/main/resources/natives/sable_rapier/sable_rapier_x86_64_windows.dll
+          fail_on_unmatched_files: true
+          generate_release_notes: true
