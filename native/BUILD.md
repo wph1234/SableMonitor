@@ -63,8 +63,9 @@ no-ops and every number reads zero.
 
 ### Alternative: use the published fork
 
-The same changes are published as a branch of the Rapier fork, so you can skip the local checkout and
-the patch entirely:
+The same change is also published as a branch of the Rapier fork
+([`sablemonitor/0.32.0-profiling`](https://github.com/wph1234/rapier/tree/sablemonitor/0.32.0-profiling),
+with its own CI), so you can skip the local checkout and the patch entirely:
 
 ```toml
 rapier3d = { git = "https://github.com/wph1234/rapier", rev = "1fe2f6f422dd0519b70060c23f00157b9cb95254", features = [
@@ -77,6 +78,10 @@ rapier3d = { git = "https://github.com/wph1234/rapier", rev = "1fe2f6f422dd0519b
 Trade-off: a `git` dependency needs network access (or a vendored git checkout) on every clean build,
 while the `path` dependency above builds from the local clone. The CI in this repository uses the
 patch, so it works even if the fork is unavailable.
+
+The **patch is authoritative**: when the pinned Rapier rev moves, regenerate
+`native/patches/rapier-profiling.patch` and rebase the fork branch onto the new rev, or simply drop the
+fork route — nothing in the build depends on it.
 
 ## 5. Vendor the dependencies
 
