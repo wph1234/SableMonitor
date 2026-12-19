@@ -4,7 +4,9 @@
   "package": "dev.wphuujmhu.sablemonitor.mixin",
   "compatibilityLevel": "JAVA_21",
   "mixins": [
-    "RapierNativeLoaderMixin"
+    "RapierNativeLoaderMixin",
+    "ServerLevelMixin",
+    "SubLevelHoldingChunkMapMixin"
   ],
   "client": [
   ],

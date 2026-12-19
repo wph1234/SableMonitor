@@ -17,6 +17,7 @@ repositories {
     maven { url = "https://maven.theillusivec4.top/" } // Curios
     maven { url = "https://raw.githubusercontent.com/Fuzss/modresources/main/maven/" }
     maven { url = 'https://maven.blamejared.com' }
+    maven { url = "https://cursemaven.com" }
 
     exclusiveContent {
         forRepository {
@@ -137,13 +138,14 @@ dependencies {
     // Sable's Rapier JNI bridge. Sable jarjars it at runtime, so this is compile-only:
     // we need the class shape (Rapier3D / native method names), not a second copy.
     compileOnly("dev.ryanhcode.sable:sable-sable_rapier-${project.minecraft_version}:${project.sable_version}")
+    runtimeOnly("maven.modrinth:wVnz7KNf:jSPWQAww")
     implementation("dev.simulated_team.simulated:simulated-neoforge-${project.minecraft_version}:${project.simulated_version}") {
         exclude(group: "cc.tweaked", module: "cc-tweaked-1.21.1-forge")
     }
-    implementation("dev.eriksonn.aeronautics:aeronautics-neoforge-${project.minecraft_version}:${project.simulated_version}") {
+    runtimeOnly("dev.eriksonn.aeronautics:aeronautics-neoforge-${project.minecraft_version}:${project.simulated_version}") {
         exclude(group: "cc.tweaked", module: "cc-tweaked-1.21.1-forge")
     }
-    implementation("dev.ryanhcode.offroad:offroad-neoforge-${project.minecraft_version}:${project.simulated_version}") {
+    runtimeOnly("dev.ryanhcode.offroad:offroad-neoforge-${project.minecraft_version}:${project.simulated_version}") {
         exclude(group: "cc.tweaked", module: "cc-tweaked-1.21.1-forge")
     }
 }
@@ -162,7 +164,7 @@ var generateModMetadata = tasks.register("generateModMetadata", ProcessResources
                              mod_version            : mod_version,
                              mod_authors            : mod_authors,
                              mod_description        : mod_description,
-                             sable_version_range    : sable_version_range]
+                             sable_version          : sable_version]
     inputs.properties replaceProperties
     expand replaceProperties
     from "src/main/templates"
