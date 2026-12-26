@@ -333,9 +333,13 @@ public final class SableMonitorCommand {
                 .withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal("Teleport to the sub-level")))
                 .withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, String.format("/sablemonitor actions %s teleportTo", subLevel.getUniqueId()))));
 
-        MutableComponent teleportHere = Component.literal("[TH]").setStyle(Style.EMPTY.withColor(ChatFormatting.GRAY)
-                .withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal("Teleport the sub-level here, include sublevels that connected to it")))
-                .withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, String.format("/sablemonitor actions %s teleportHere", subLevel.getUniqueId()))));
+        Style teleportHereStyle = Style.EMPTY.withColor(ChatFormatting.GRAY)
+                .withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal(isSimulatedLoaded
+                        ? "Teleport the sub-level here, include sublevels that connected to it"
+                        : "This action requires Simulated")));
+        MutableComponent teleportHere = Component.literal("[TH]").setStyle(isSimulatedLoaded
+                ? teleportHereStyle.withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, String.format("/sablemonitor actions %s teleportHere", subLevel.getUniqueId())))
+                : teleportHereStyle.withStrikethrough(true));
 
         MutableComponent resetMomentum = Component.literal("[RM]").setStyle(Style.EMPTY.withColor(ChatFormatting.GRAY)
                 .withHoverEvent(new HoverEvent(HoverEvent.Action.SHOW_TEXT, Component.literal("Stop the sub-level's movement, include sublevels that connected to it")))
