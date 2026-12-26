@@ -1,192 +1,90 @@
-# `sable_rapier` patch: attribution, tick window, JNI export
+# Sable Rapier profiling patch
 
-This is the second half of the measurement: it takes Rapier's per-slot samples, keeps them aligned
-to game ticks, and hands them to Java. Everything happens inside Sable's own
-`sable_rapier/src/main/rust/rapier/` crate.
+The [patch](../patches/sable-rapier-profiling.patch) targets Sable `mc1.21.1-2.0.6-neoforge`.
+It connects [Rapier's per-body counters](../rapier/PATCH.md) to Sable's sub-levels and publishes
+one snapshot per scene for Java. See the [build guide](../BUILD.md) for checkout, patching and
+dependency setup.
+
+All paths below are relative to `sable_rapier/src/main/rust/` in the Sable checkout.
 
 | File | Change |
 |---|---|
-| `Cargo.toml` | `rapier3d` points at the locally patched copy and enables `profiler` |
-| `.cargo/config.toml` | route `crates-io` through a vendored directory |
-| `src/scene.rs` | per-sub-level slot bookkeeping + tick-scoped accumulators |
-| `src/lib.rs` | process-wide slot pool, `user_data` tagging, tick window, two JNI exports |
+| `rapier/Cargo.toml` | Uses the sibling Rapier checkout at `../../../../../../rapier/crates/rapier3d` and enables `simd-nightly`, `parallel` and `profiler`. |
+| `Cargo.lock` and `.cargo/config.toml` | Record the local Rapier dependency and `web-time`, and direct Cargo to `vendor/` for registry crates. |
+| `rapier/src/lib.rs` | Manages the shared slot pool, tags bodies, records substeps and exposes two JNI methods. |
+| `rapier/src/scene.rs` | Tracks slot owners and keeps the current and last completed tick for each scene. |
 
-Apply it directly:
+## Slot lifetime
 
-```bash
-git -C .native-src/sable apply native/patches/sable-rapier-profiling.patch
-```
+`createSubLevel` calls `SableSceneData::alloc_profile_slot` and writes the slot index to
+`RigidBody::user_data`. The scene's `profile_slot_of` map holds one `ProfileSlot` owner per
+tracked runtime ID. Repeated requests for the same ID in that scene return the same index.
 
-## 1. `Cargo.toml` — use the patched Rapier
+All scenes share one pool because Rapier's counters are process-wide. `alloc_slot` reuses a
+free index first, then allocates up to 65,535 nonzero slots. If the pool is full, the new body
+uses slot 0 and has no individual report. Only dynamic sub-levels receive tags. Kinematic
+contraptions, boxes and ropes also use slot 0. A **runtime ID of 0** is valid and can own a
+nonzero slot.
 
-```toml
-rapier3d = { path = "../../../../../../rapier/crates/rapier3d", features = [
-    "simd-nightly",
-    "parallel",
-    "profiler",
-] }
-```
+`removeSubLevel` waits for the simulation write lock, removes the body and drops its slot owner.
+Scene teardown also drops any remaining owners. `ProfileSlot::drop` calls `take_slot` to discard
+unpublished counters before returning the index to the pool, even when sampling is off.
+This prevents a new owner in any scene from inheriting the previous body's work.
 
-`profiler` is what makes Rapier's `Counters` do anything; without it the global stage timings are
-all zero. The path is relative to `rust/rapier/` so the checkout can be moved freely — adjust it if
-your layout differs.
+## Tick snapshots
 
-## 2. `.cargo/config.toml` — offline builds
+Each `PhysicsScene` keeps a `Mutex<ProfileState>`. A call to `Rapier3D.tick` publishes the
+preceding tick before the next set of substeps runs.
 
-```toml
-[source.crates-io]
-replace-with = "vendored-sources"
+1. Rapier resets its stage counters on every `PhysicsPipeline::step`. After each substep,
+   `Rapier3D.step` adds the timings to `GlobalAccum` and increments `current_substeps`.
+   `note_sampling` remembers whether sampling was on at either end of the substep.
+2. At the tick boundary, `should_drain_samples` checks the current switch and the scene's
+   remembered state. The scene drains while enabled and once after stopping, even if sampling
+   stopped before the first `tick`. Further disabled ticks skip the slot walk. Stage timings
+   continue to accumulate and publish.
+3. When a drain is due, `take_profile_samples` walks only this scene's `profile_slot_of` map
+   under the scene data read lock. It calls `take_slot` for each owner and captures each
+   nonempty sample together with its runtime ID.
+4. If any substeps ran, `finish_tick` publishes the totals, substep count and captured records
+   as `ProfileState::last`, then resets the in-progress totals. A tick with no substeps keeps
+   the previous snapshot, as happens when physics is paused.
 
-[source.vendored-sources]
-directory = "vendor"
-```
+`ProfileTick::samples` stores `(i32, SlotSample)` pairs. JNI reads the captured IDs directly.
+Removing a body or reusing its slot after publication leaves the snapshot unchanged.
 
-Populate `vendor/` with `cargo vendor vendor`, or with
-[`../tools/vendor.py`](../tools/vendor.py) when cargo cannot reach crates.io. The `profiler` feature
-pulls in `web-time`, which is not part of Sable's original `Cargo.lock` — the lock file is patched as
-well.
+## JNI contract
 
-## 3. `src/scene.rs` — slots and the tick window
+The native symbols must match the package and method names in
+[`NativePhysicsProfile.java`](../../src/main/java/dev/wphuujmhu/sablemonitor/natives/NativePhysicsProfile.java).
 
-### Slot bookkeeping on `SableSceneData`
+- `setEnabled0(boolean enabled)` switches per-sub-level sampling for all scenes.
+- `takeProfile0(long sceneHandle)` reads the scene's last published snapshot without consuming
+  it. Repeated reads return the same values until the next publication.
 
-```rust
-/// profiling slot -> sable sub-level id
-pub profile_slot_ids: HashMap<u32, i32>,
-/// sable sub-level id -> profiling slot
-pub profile_slot_of: HashMap<LevelColliderID, u32>,
-```
-
-```rust
-impl SableSceneData {
-    pub fn alloc_profile_slot(&mut self, id: LevelColliderID) -> u32 { /* crate::alloc_slot() */ }
-    pub fn free_profile_slot(&mut self, id: LevelColliderID) { /* returns the slot to the pool */ }
-    pub fn owns_profile_slot(&self, slot: u32) -> bool { /* slot != 0 && slot in profile_slot_ids */ }
-}
-```
-
-Slots come from a **process-wide** pool (`crate::alloc_slot`), not from a per-scene `Vec`. Two
-scenes (overworld, nether, …) would otherwise both allocate slot 1 and a single slot would mean two
-different bodies in Rapier's global counters. `owns_profile_slot` is what lets a scene consume only
-its own samples.
-
-### Tick-scoped accumulators
-
-```rust
-pub struct GlobalAccum { step_ms, broad_ms, narrow_ms, island_ms, solver_ms, ccd_ms, update_ms }
-pub struct ProfileTick { global: GlobalAccum, slots: Vec<SlotSample>, substeps: u32 }
-pub struct ProfileState { current: GlobalAccum, current_substeps: u32, last: ProfileTick }
-```
-
-`GlobalAccum::add(&Counters)` sums one substep's stage timings. `ProfileState::finish_tick(samples)`
-publishes the in-flight tick as `last` — but only if at least one substep ran, so a paused physics
-scene keeps showing the last real numbers instead of a row of zeros.
-
-`PhysicsScene` gets one extra field:
-
-```rust
-pub profile: std::sync::Mutex<ProfileState>,
-```
-
-A `Mutex` is enough: `step()` holds a shared reference to the scene, and the lock is only taken once
-per substep and once per tick.
-
-## 4. `src/lib.rs` — tagging, tick window, export
-
-### Process-wide slot pool
-
-```rust
-pub struct SlotPool { /* next: u32, free: Vec<u32> */ }
-static SLOT_POOL: Mutex<SlotPool> = …;
-
-pub fn alloc_slot() -> Option<u32> { /* starts at 1; 0 is the world bucket */ }
-pub fn free_slot(slot: u32) { /* returns it to the pool */ }
-```
-
-`alloc_profile_slot` falls back to `0` when the pool is exhausted (65,536 slots): the sub-level then
-merges into the "world" bucket instead of breaking.
-
-### Tagging a sub-level
-
-```rust
-// createSubLevel
-let profile_slot = sable_data.alloc_profile_slot(id as LevelColliderID);
-rigid_body.user_data = profile_slot as u128;
-```
-
-```rust
-// removeSubLevel
-sable_data.free_profile_slot(id as LevelColliderID);
-```
-
-`RigidBody::user_data` is a public `u128` field, so no Rapier change is needed for this.
-
-### Tick window
-
-```rust
-// tick() — runs once per game tick, before that tick's substeps
-let samples = {
-    let sable_data = scene.sable_data.read().unwrap();
-    rapier3d::profiling::take_filtered(|slot| sable_data.owns_profile_slot(slot))
-};
-scene.profile.lock().unwrap().finish_tick(samples);
-```
-
-```rust
-// step() — one substep, after PhysicsPipeline::step(…)
-let mut profile = scene.profile.lock().unwrap();
-profile.current.add(&sim.pipeline.counters);
-profile.current_substeps += 1;
-```
-
-Why this shape: Rapier resets `Counters` at the start of every step, and a tick can run several
-substeps. Accumulating in `step` and publishing in `tick` gives exactly one complete tick per
-publication, never a partial one.
-
-### JNI exports
-
-```rust
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_wphuujmhu_sablemonitor_natives_NativePhysicsProfile_setEnabled0(
-    _env: JNIEnv, _class: JClass, enabled: jboolean,
-) { rapier3d::profiling::set_enabled(enabled != 0); }
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_wphuujmhu_sablemonitor_natives_NativePhysicsProfile_takeProfile0(
-    env: JNIEnv, _class: JClass, handle: jlong,
-) -> JDoubleArray { /* read `last`, do not clear it */ }
-```
-
-Symbol names are derived from the Java class, so they must match
-`dev.wphuujmhu.sablemonitor.natives.NativePhysicsProfile` exactly. Renaming the Java package without
-rebuilding the DLL produces `UnsatisfiedLinkError` at runtime — nothing else.
-
-Payload layout (all `double`):
+The returned `double[]` contains nine header values followed by five values per record.
 
 | Index | Value |
 |---|---|
-| 0 | `step_ms` — wall clock of the whole `PhysicsPipeline::step`, summed over substeps |
-| 1 | `broad_ms` |
-| 2 | `narrow_ms` |
-| 3 | `island_ms` |
-| 4 | `solver_ms` |
-| 5 | `ccd_ms` |
-| 6 | `update_ms` |
-| 7 | `substeps` — how many `step` calls this tick made |
+| 0 | `step_ms`, the total elapsed time of the physics steps |
+| 1–6 | `broad_ms`, `narrow_ms`, `island_ms`, `solver_ms`, `ccd_ms`, `update_ms` |
+| 7 | `substeps`, the number of `step` calls |
 | 8 | `recordCount` |
+| `9 + 5 * i` through `13 + 5 * i` | Runtime ID, `narrow_ns`, `solver_ns`, `pairs`, `island_max` for record `i`, starting at 0 |
 
-Then `recordCount` records of 5 values: `id` (the sub-level's runtime id), `narrow_ns`, `solver_ns`,
-`pairs`, `island_max`.
+Java converts the per-body nanoseconds to milliseconds. These estimates can include concurrent
+work on several threads. Use them to rank sub-levels and the header timings to measure elapsed
+time for the scene.
 
-The read is **non-destructive**: `/sablemonitor dump` twice in the same tick shows the same numbers.
-Slot 0 is filtered out here — it is the untagged world bucket, already covered by the global timings.
+## Tests
 
-## Notes
+The Rust test `drains_once_after_stopping_per_scene` checks that each scene tracks its own
+final drain across stop and restart. After setting up `vendor/`, run it from the Rust workspace.
 
-- **Only dynamic sub-levels are tagged.** Kinematic contraptions, boxes and ropes keep
-  `user_data == 0`, so their cost lands in the world bucket. Allocate slots in
-  `createKinematicContraption` / `createBox` / `createRope` too if you want them reported.
-- **Cost when enabled:** two `Instant::now()` per pair plus two relaxed `fetch_add`s; one clock pair
-  per island. When disabled, one relaxed `AtomicBool::load` per sample point.
-- **Units.** Per-sub-level times are nanoseconds accumulated over substeps × Rayon workers. They are
-  valid for ranking sub-levels; the wall-clock totals come from `Counters`.
+```bash
+cargo test --release --locked --offline --lib -p sable_rapier drains_once_after_stopping_per_scene
+```
+
+The [standalone JNI tests](../tests/NativePhysicsProfile.java) check snapshot stability after
+slot reuse, pending counters across scenes and removal while disabled. They also check a
+32-body island over two substeps and stopping before the first tick followed by a restart.

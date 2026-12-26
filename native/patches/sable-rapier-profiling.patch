@@ -75,7 +75,7 @@ index ccdfa03..83e5afe 100644
  rayon = "1.10.0"
  dashmap = "7.0.0-rc2"
 diff --git a/sable_rapier/src/main/rust/rapier/src/lib.rs b/sable_rapier/src/main/rust/rapier/src/lib.rs
-index 970b124..b65199b 100644
+index 970b124..a08f471 100644
 --- a/sable_rapier/src/main/rust/rapier/src/lib.rs
 +++ b/sable_rapier/src/main/rust/rapier/src/lib.rs
 @@ -48,7 +48,7 @@
@@ -87,7 +87,7 @@ index 970b124..b65199b 100644
  
  #[derive(Debug)]
  pub struct ActiveLevelColliderInfo {
-@@ -279,6 +279,55 @@ pub fn get_physics_state_mut() -> std::sync::RwLockWriteGuard<'static, PhysicsSt
+@@ -279,6 +279,53 @@ pub fn get_physics_state_mut() -> std::sync::RwLockWriteGuard<'static, PhysicsSt
          .unwrap()
  }
  
@@ -98,7 +98,7 @@ index 970b124..b65199b 100644
 +// sample table could not tell them apart.
 +
 +/// Hands out profiling slots; slots are recycled when a sub-level leaves the pipeline.
-+pub struct SlotPool {
++struct SlotPool {
 +    next: u32,
 +    free: Vec<u32>,
 +}
@@ -108,12 +108,14 @@ index 970b124..b65199b 100644
 +    free: Vec::new(),
 +});
 +
-+/// Allocates a profiling slot, or `None` when the pool is exhausted.
-+pub fn alloc_slot() -> Option<u32> {
++/// A single owner, dropped on body removal or when the entire scene goes away.
++struct ProfileSlot(u32);
++
++fn alloc_slot() -> Option<ProfileSlot> {
 +    let mut pool = SLOT_POOL.lock().unwrap();
 +
 +    if let Some(slot) = pool.free.pop() {
-+        return Some(slot);
++        return Some(ProfileSlot(slot));
 +    }
 +
 +    let slot = pool.next;
@@ -123,19 +125,15 @@ index 970b124..b65199b 100644
 +    }
 +
 +    pool.next += 1;
-+    Some(slot)
++    Some(ProfileSlot(slot))
 +}
 +
-+/// Returns a profiling slot to the pool.
-+pub fn free_slot(slot: u32) {
-+    if slot == 0 {
-+        return;
-+    }
-+
-+    let mut pool = SLOT_POOL.lock().unwrap();
-+
-+    if !pool.free.contains(&slot) {
-+        pool.free.push(slot);
++impl Drop for ProfileSlot {
++    fn drop(&mut self) {
++        // The body has left the solver. Discard unpublished work before another
++        // scene can acquire this slot, even if profiling was stopped meanwhile.
++        rapier3d::profiling::take_slot(self.0);
++        SLOT_POOL.lock().unwrap().free.push(self.0);
 +    }
 +}
 +// <<< SableMonitor <<<
@@ -143,18 +141,17 @@ index 970b124..b65199b 100644
  #[inline(always)]
  pub fn get_rigid_body_mut<'a>(
      sim: &'a mut SimulationSceneData,
-@@ -402,6 +451,10 @@ pub extern "system" fn Java_dev_ryanhcode_sable_physics_impl_rapier_Rapier3D_ini
+@@ -402,6 +449,9 @@ pub extern "system" fn Java_dev_ryanhcode_sable_physics_impl_rapier_Rapier3D_ini
          rope_map: RopeMap::default(),
          level_colliders: HashMap::<LevelColliderID, ActiveLevelColliderInfo>::new(),
          rigid_bodies: HashMap::<LevelColliderID, RigidBodyHandle>::new(),
 +        // >>> SableMonitor >>>
-+        profile_slot_ids: HashMap::new(),
 +        profile_slot_of: HashMap::new(),
 +        // <<< SableMonitor <<<
      }));
      let manifold_info_map = Arc::new(SableManifoldInfoMap::default());
      let reported_collisions = Arc::new(ReportedCollisionBuffer::new());
-@@ -443,6 +496,9 @@ pub extern "system" fn Java_dev_ryanhcode_sable_physics_impl_rapier_Rapier3D_ini
+@@ -443,6 +493,9 @@ pub extern "system" fn Java_dev_ryanhcode_sable_physics_impl_rapier_Rapier3D_ini
          gravity: Vec3::new(x as Real, y as Real, z as Real),
          universal_drag: universal_drag as Real,
          manifold_info_map,
@@ -164,7 +161,7 @@ index 970b124..b65199b 100644
      };
  
      {
-@@ -500,6 +556,19 @@ pub extern "system" fn Java_dev_ryanhcode_sable_physics_impl_rapier_Rapier3D_tic
+@@ -500,6 +553,20 @@ pub extern "system" fn Java_dev_ryanhcode_sable_physics_impl_rapier_Rapier3D_tic
              rope::tick(scene);
              joints::tick(scene);
              compute_buoyancy(scene);
@@ -174,17 +171,26 @@ index 970b124..b65199b 100644
 +            // `tick` runs once per game tick, before that tick's substeps, so this is where a
 +            // finished tick gets snapshotted. Only this scene's slots are consumed; the other
 +            // dimensions keep theirs until their own tick comes around.
-+            let samples = {
++            let should_drain = scene.profile.lock().unwrap().should_drain_samples(rapier3d::profiling::is_enabled());
++            let samples = if should_drain {
 +                let sable_data = scene.sable_data.read().unwrap();
-+                rapier3d::profiling::take_filtered(|slot| sable_data.owns_profile_slot(slot))
-+            };
++                sable_data.take_profile_samples()
++            } else { Vec::new() };
 +
 +            scene.profile.lock().unwrap().finish_tick(samples);
 +            // <<< SableMonitor <<<
          });
      }));
  
-@@ -544,6 +613,14 @@ pub extern "system" fn Java_dev_ryanhcode_sable_physics_impl_rapier_Rapier3D_ste
+@@ -530,6 +597,7 @@ pub extern "system" fn Java_dev_ryanhcode_sable_physics_impl_rapier_Rapier3D_ste
+             let params = get_physics_state();
+             let params = &params.integration_parameters;
+ 
++            let sampling_at_start = rapier3d::profiling::is_enabled();
+             sim.pipeline.step(
+                 gravity,
+                 params,
+@@ -544,6 +612,15 @@ pub extern "system" fn Java_dev_ryanhcode_sable_physics_impl_rapier_Rapier3D_ste
                  &sim.physics_hooks,
                  &sim.event_handler,
              );
@@ -194,6 +200,7 @@ index 970b124..b65199b 100644
 +                let mut profile = scene.profile.lock().unwrap();
 +                profile.current.add(&sim.pipeline.counters);
 +                profile.current_substeps += 1;
++                profile.note_sampling(sampling_at_start || rapier3d::profiling::is_enabled());
 +            }
 +            // <<< SableMonitor <<<
          });
@@ -211,18 +218,36 @@ index 970b124..b65199b 100644
          let handle = sim_data.rigid_body_set.insert(rigid_body);
  
          // make a level collider
-@@ -725,6 +807,10 @@ pub extern "system" fn Java_dev_ryanhcode_sable_physics_impl_rapier_Rapier3D_rem
+@@ -723,6 +805,9 @@ pub extern "system" fn Java_dev_ryanhcode_sable_physics_impl_rapier_Rapier3D_rem
+     id: jint,
+ ) {
      with_handle(handle, |scene| {
++        // >>> SableMonitor >>> Wait for the step's workers before retiring their slot.
++        let mut sim_data = scene.sim_data.write().unwrap();
++        // <<< SableMonitor <<<
          let mut sable_data = scene.sable_data.write().unwrap();
  
-+        // >>> SableMonitor >>>
-+        sable_data.free_profile_slot(id as LevelColliderID);
-+        // <<< SableMonitor <<<
-+
          sable_data.level_colliders.remove(&(id as LevelColliderID));
-         let handle = sable_data
-             .rigid_bodies
-@@ -1453,3 +1539,83 @@ pub extern "system" fn Java_dev_ryanhcode_sable_physics_impl_rapier_Rapier3D_get
+@@ -731,8 +816,6 @@ pub extern "system" fn Java_dev_ryanhcode_sable_physics_impl_rapier_Rapier3D_rem
+             .remove(&(id as LevelColliderID))
+             .expect("No rigid body for id");
+ 
+-        let mut sim_data = scene.sim_data.write().unwrap();
+-
+         let sim_data = &mut *sim_data;
+         let rigid_body_set = &mut sim_data.rigid_body_set;
+         let island_manager = &mut sim_data.island_manager;
+@@ -748,6 +831,9 @@ pub extern "system" fn Java_dev_ryanhcode_sable_physics_impl_rapier_Rapier3D_rem
+             multibody_joint_set,
+             true,
+         );
++        // >>> SableMonitor >>> Dropping the owner clears and recycles the slot.
++        sable_data.profile_slot_of.remove(&(id as LevelColliderID));
++        // <<< SableMonitor <<<
+     })
+ }
+ 
+@@ -1453,3 +1539,71 @@ pub extern "system" fn Java_dev_ryanhcode_sable_physics_impl_rapier_Rapier3D_get
          .unwrap();
      })
  }
@@ -245,11 +270,11 @@ index 970b124..b65199b 100644
 +    rapier3d::profiling::set_enabled(enabled != 0);
 +}
 +
-+/// Reads and clears this tick's samples.
++/// Reads the last published tick without consuming it.
 +///
 +/// Layout:
 +///   [0] step_ms   [1] broad_ms  [2] narrow_ms  [3] island_ms
-+///   [4] solver_ms [5] ccd_ms    [6] update_ms  [7] contact_pairs
++///   [4] solver_ms [5] ccd_ms    [6] update_ms  [7] substeps
 +///   [8] recordCount
 +/// then `recordCount` records of 5 values: id, narrow_ns, solver_ns, pairs, island_max
 +#[unsafe(no_mangle)]
@@ -277,28 +302,16 @@ index 970b124..b65199b 100644
 +        out.push(last.global.update_ms);
 +        out.push(last.substeps as f64);
 +
-+        let sable_data = scene.sable_data.read().unwrap();
-+
-+        let mut records: Vec<jdouble> = Vec::with_capacity(last.slots.len() * 5);
-+        let mut count = 0.0;
-+
-+        for sample in &last.slots {
-+            // Slot 0 is the "untagged" bucket (world geometry, ground, kinematic contraptions,
-+            // boxes, ropes). It is already covered by the global stage timings.
-+            let Some(&id) = sable_data.profile_slot_ids.get(&sample.slot) else {
-+                continue;
-+            };
-+
-+            records.push(id as jdouble);
-+            records.push(sample.narrow_ns as jdouble);
-+            records.push(sample.solver_ns as jdouble);
-+            records.push(sample.pairs as jdouble);
-+            records.push(sample.island_max as jdouble);
-+            count += 1.0;
++        // The slot may already belong to another body. Only use the captured ID.
++        out.push(last.samples.len() as jdouble);
++        out.reserve(last.samples.len() * 5);
++        for &(id, sample) in &last.samples {
++            out.push(id as jdouble);
++            out.push(sample.narrow_ns as jdouble);
++            out.push(sample.solver_ns as jdouble);
++            out.push(sample.pairs as jdouble);
++            out.push(sample.island_max as jdouble);
 +        }
-+
-+        out.push(count);
-+        out.extend_from_slice(&records);
 +    });
 +
 +    let array = env.new_double_array(out.len() as jint).unwrap();
@@ -306,24 +319,18 @@ index 970b124..b65199b 100644
 +    array
 +}
 +// <<< SableMonitor <<<
-\ No newline at end of file
 diff --git a/sable_rapier/src/main/rust/rapier/src/scene.rs b/sable_rapier/src/main/rust/rapier/src/scene.rs
-index 721c057..06cf0c2 100644
+index 721c057..421d278 100644
 --- a/sable_rapier/src/main/rust/rapier/src/scene.rs
 +++ b/sable_rapier/src/main/rust/rapier/src/scene.rs
-@@ -85,6 +85,87 @@ pub struct SableSceneData {
+@@ -85,6 +85,91 @@ pub struct SableSceneData {
  
      pub level_colliders: HashMap<LevelColliderID, ActiveLevelColliderInfo>,
      pub rigid_bodies: HashMap<LevelColliderID, RigidBodyHandle>,
 +
 +    // >>> SableMonitor >>> per-sub-level profiling slot bookkeeping
-+    /// profiling slot -> sable sub-level id
-+    ///
-+    /// Slots come from a process-wide pool ([`crate::alloc_slot`]), so they are unique across every
-+    /// scene; this map is what lets one scene claim only its own samples.
-+    pub profile_slot_ids: HashMap<u32, i32>,
-+    /// sable sub-level id -> profiling slot
-+    pub profile_slot_of: HashMap<LevelColliderID, u32>,
++    /// Each entry owns one process-wide slot for the lifetime of its body.
++    pub(crate) profile_slot_of: HashMap<LevelColliderID, crate::ProfileSlot>,
 +    // <<< SableMonitor <<<
 +}
 +
@@ -363,8 +370,8 @@ index 721c057..06cf0c2 100644
 +pub struct ProfileTick {
 +    /// Wall-clock stage timings, summed over every substep of the tick.
 +    pub global: GlobalAccum,
-+    /// Per-slot sums, also summed over every substep of the tick.
-+    pub slots: Vec<rapier3d::profiling::SlotSample>,
++    /// The runtime ID is frozen alongside the counters before the slot can be recycled.
++    pub samples: Vec<(i32, rapier3d::profiling::SlotSample)>,
 +    /// How many `step` calls this tick made.
 +    pub substeps: u32,
 +}
@@ -375,21 +382,30 @@ index 721c057..06cf0c2 100644
 +    pub current: GlobalAccum,
 +    pub current_substeps: u32,
 +    pub last: ProfileTick,
++    sampling_was_enabled: bool,
 +}
 +
 +impl ProfileState {
++    /// Drain once after sampling stops, then skip disabled ticks.
++    pub fn should_drain_samples(&mut self, enabled: bool) -> bool {
++        let should_drain = enabled || self.sampling_was_enabled;
++        self.sampling_was_enabled = enabled;
++        should_drain
++        }
++    pub fn note_sampling(&mut self, enabled: bool) { self.sampling_was_enabled |= enabled; }
++
 +    /// Publishes the in-flight tick if any physics ran, otherwise keeps the previous one.
 +    ///
 +    /// Keeping the previous one matters: Sable still calls `tick` while physics is paused (no
 +    /// substeps), and blanking the display there would look like "physics costs nothing".
-+    pub fn finish_tick(&mut self, slots: Vec<rapier3d::profiling::SlotSample>) {
++    pub fn finish_tick(&mut self, samples: Vec<(i32, rapier3d::profiling::SlotSample)>) {
 +        if self.current_substeps == 0 {
 +            return;
 +        }
 +
 +        self.last = ProfileTick {
 +            global: self.current,
-+            slots,
++            samples,
 +            substeps: self.current_substeps,
 +        };
 +
@@ -399,7 +415,7 @@ index 721c057..06cf0c2 100644
  }
  
  /// A physics scene
-@@ -107,6 +188,9 @@ pub struct PhysicsScene {
+@@ -107,6 +192,9 @@ pub struct PhysicsScene {
  
      /// Universal linear drag applied to all bodies
      pub universal_drag: Real,
@@ -409,7 +425,7 @@ index 721c057..06cf0c2 100644
  }
  
  #[derive(Default)]
-@@ -140,6 +224,41 @@ fn get_chunk(&self, x: i32, y: i32, z: i32) -> Option<&ChunkSection> {
+@@ -140,6 +228,38 @@ fn get_chunk(&self, x: i32, y: i32, z: i32) -> Option<&ChunkSection> {
  }
  
  impl SableSceneData {
@@ -420,7 +436,7 @@ index 721c057..06cf0c2 100644
 +    /// two different scenes (overworld / nether / end each have their own scene).
 +    pub fn alloc_profile_slot(&mut self, id: LevelColliderID) -> u32 {
 +        if let Some(slot) = self.profile_slot_of.get(&id) {
-+            return *slot;
++            return slot.0;
 +        }
 +
 +        let Some(slot) = crate::alloc_slot() else {
@@ -429,25 +445,46 @@ index 721c057..06cf0c2 100644
 +            return 0;
 +        };
 +
-+        self.profile_slot_ids.insert(slot, id as i32);
++        let index = slot.0;
 +        self.profile_slot_of.insert(id, slot);
-+        slot
++        index
 +    }
 +
-+    /// Releases the profiling slot of a sub-level (called when it leaves the pipeline).
-+    pub fn free_profile_slot(&mut self, id: LevelColliderID) {
-+        if let Some(slot) = self.profile_slot_of.remove(&id) {
-+            self.profile_slot_ids.remove(&slot);
-+            crate::free_slot(slot);
-+        }
-+    }
-+
-+    /// Whether this scene owns the given profiling slot.
-+    pub fn owns_profile_slot(&self, slot: u32) -> bool {
-+        slot != 0 && self.profile_slot_ids.contains_key(&slot)
++    /// Drain only this scene's slots while the read lock pins their owners.
++    pub fn take_profile_samples(&self) -> Vec<(i32, rapier3d::profiling::SlotSample)> {
++        self.profile_slot_of
++            .iter()
++            .filter_map(|(&id, slot)| {
++                rapier3d::profiling::take_slot(slot.0).map(|sample| (id as i32, sample))
++            })
++            .collect()
 +    }
 +    // <<< SableMonitor <<<
 +
      pub fn get_octree_chunk(&self, x: i32, y: i32, z: i32) -> Option<&OctreeChunkSection> {
          self.octree_chunks.get(&pack_section_pos(x, y, z))
      }
+@@ -153,3 +273,23 @@ pub fn get_octree_chunk_mut(
+         self.octree_chunks.get_mut(&pack_section_pos(x, y, z))
+     }
+ }
++#[cfg(test)]
++mod profile_state_tests {
++    use super::ProfileState;
++    #[test]
++    fn drains_once_after_stopping_per_scene() {
++        let mut first = ProfileState::default();
++        let mut second = ProfileState::default();
++        assert!(!first.should_drain_samples(false));
++        assert!(!second.should_drain_samples(false));
++        assert!(first.should_drain_samples(true));
++        assert!(first.should_drain_samples(true));
++        assert!(!second.should_drain_samples(false));
++        assert!(first.should_drain_samples(false));
++        assert!(!first.should_drain_samples(false));
++        assert!(first.should_drain_samples(true));
++        second.note_sampling(true);
++        assert!(second.should_drain_samples(false));
++        assert!(!second.should_drain_samples(false));
++        }
++    }

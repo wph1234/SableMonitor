@@ -72,6 +72,19 @@ jobs:
         working-directory: .native-src/sable/sable_rapier/src/main/rust
         run: cargo build --release --lib
 
+      - name: Set up Java for JNI tests
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Test profiling against the built DLL
+        shell: bash
+        run: |
+          javac -d build/native-tests native/tests/*.java
+          java -cp build/native-tests dev.wphuujmhu.sablemonitor.natives.NativePhysicsProfile \
+            "${SABLE_RUST_DIR}/target/release/sable_rapier.dll"
+
       - name: Install into resources
         shell: bash
         run: |

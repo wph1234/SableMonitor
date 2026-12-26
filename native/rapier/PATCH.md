@@ -1,119 +1,80 @@
-# Rapier patch: per-pair and per-island timers
+# Rapier profiling patch
 
-Adds the measurement points to [`rapier`](https://github.com/ryanhcode/rapier) and nothing else:
-one new module plus three one-line insertions. No new crate dependencies.
+The [patch](../patches/rapier-profiling.patch) targets [ryanhcode/rapier](https://github.com/ryanhcode/rapier)
+at `38e92f117590862481a53df6fc69a5d893e29186`. Follow the [build guide](../BUILD.md) to apply it
+alongside the [Sable patch](../sable_rapier/PATCH.md). [`src/profiling.rs`](src/profiling.rs)
+is a copy of the module the patch adds and exports from `src/lib.rs`.
 
-| File | Change |
+## Slots and sampling
+
+Sable writes a unique nonzero slot into each tracked body's `RigidBody::user_data`. Rapier stores
+four counters per slot in process-wide arrays of relaxed atomics. Of the 65,536 slots, slot 0
+represents untagged work and the remaining 65,535 are available to the host.
+
+`profiling::set_enabled(true)` allocates the arrays on first use (about 1.5 MiB). When sampling
+is off, both guards check a flag and skip the clock and slot lookups. Existing counters remain
+available for a final read. Sable also enables Rapier's `profiler` feature for stage timings,
+which run independently of this switch.
+
+## Narrow phase
+
+In `src/geometry/narrow_phase.rs`, `NarrowPhase::compute_contacts` creates a `PairGuard` for
+each collider pair it visits. Dropping the guard records elapsed time even on early exits.
+`pairs` counts visits, so a pair can appear several times in one tick. Sensor intersections in
+`compute_intersections` are outside this measurement.
+
+| Endpoint slots | How a visit lasting `t` nanoseconds contributes |
 |---|---|
-| `src/profiling.rs` | **new** — slot tables, RAII guards, `take*()` readers |
-| `src/lib.rs` | `pub mod profiling;` |
-| `src/geometry/narrow_phase.rs` | one guard per collider pair |
-| `src/pipeline/physics_pipeline.rs` | one guard per island solve |
+| Same slot | Add `t` to `narrow_ns` and increment `pairs` once. |
+| Different slots | Give the first slot `floor(t / 2)` and the second the remaining time. Increment `pairs` for each slot. |
 
-Apply it directly:
+The same rules apply to slot 0. For a pair against terrain, the sub-level receives roughly half
+the time and one pair. The global `TOTAL_PAIRS` counter increments once per visit, even when two
+slots receive credit.
+
+## Solver
+
+Both serial and parallel solves call `IslandSolver::init_and_solve` in
+`src/dynamics/solver/island_solver.rs`. Each solver owns a growable `profile_slots: Vec<u32>`.
+When sampling is enabled, `island_guard` clears this buffer, retaining its capacity, and collects
+every tagged member's slot before starting the timer. The guard borrows only the slot slice,
+leaving the solver free to mutate the bodies. Islands with no tagged members skip the timer.
+
+On drop, the guard splits `t` nanoseconds among all `n` tagged members. Each receives
+`floor(t / n)` in `solver_ns`, and the first `t % n` members each receive one extra nanosecond.
+The shares sum to the full measured time. Slot 0 receives no solver share. Each tagged slot's
+`island_max` records the largest island it joined during the sample window, including untagged
+members in the size.
+
+The equal split estimates each body's share of the solve. Rapier can group independent bodies
+in one island, so `island_max` alone cannot tell you how many bodies touched a sub-level.
+
+## Reading counters
+
+Wait for the physics workers using a slot to finish before draining it. While sampling is active,
+Sable calls `take_slot` once per owned slot at each tick boundary. Each scene drains once more
+after sampling stops. Releasing a slot always drains it before reuse.
+
+| Function | Effect |
+|---|---|
+| `take_slot(slot)` | Reads and clears one slot in constant time. Returns `None` for an empty or invalid slot or an uninitialized store. |
+| `take_filtered(owner)` | Scans the full slot range and drains only slots accepted by the predicate. |
+| `take()` | Scans and drains all slots, returning nonempty samples. |
+| `reset()` | Clears all four per-slot counters across the table. |
+| `take_total_pairs()` | Reads and clears the separate global visit count. |
+
+## Tests
+
+Run the two profiling tests from the root of the patched Rapier checkout. This workspace
+resolves its own dependencies and may need network access even after vendoring Sable's crates.
 
 ```bash
-git -C .native-src/rapier apply native/patches/rapier-profiling.patch
+cargo +nightly-2026-01-29 test --release --lib -p rapier3d \
+  --features simd-nightly,parallel,profiler profiling::test::
 ```
 
-The patch is generated against Rapier rev `38e92f1` (the rev Sable pins). `native/rapier/src/profiling.rs`
-is a verbatim copy of the added module if you prefer to copy it in and edit the three call sites by
-hand.
-
-## Attribution model
-
-Rapier has no idea what a "sub-level" is. The host tags a rigid body by writing a small integer into
-`RigidBody::user_data`; everything else is derived from that.
-
-- `MAX_SLOTS = 1 << 16` — slot 0 is the "world"/untagged bucket, hosts allocate from 1 upward.
-- `MAX_ISLAND_TAGS = 16` — at most 16 distinct tagged bodies per island are *credited*; islands with
-  more still get their time divided by the real number of distinct tagged bodies.
-- `profiling::set_enabled(bool)` flips a single `AtomicBool`. While it is off, a sample point costs
-  one relaxed load and never calls `Instant::now()`.
-- Enabling pre-allocates the tables (four arrays of 65,536 atomics, ~1.5 MiB) on the calling thread,
-  so the first physics step does not pay for it.
-
-### Narrow phase (per collider pair)
-
-```rust
-// src/geometry/narrow_phase.rs, inside compute_contacts' par_iter_mut over edges
-let _profile_pair = crate::profiling::pair_guard(bodies, rb_handle1, rb_handle2);
-```
-
-`PairGuard::drop` records `elapsed()` into relaxed counters:
-
-| Case | `narrow_ns` | `pairs` |
-|---|---|---|
-| both endpoints tagged, different slots (`a != b`) | `t/2` to `a`, `t - t/2` to `b` | `a += 1`, `b += 1` |
-| same slot on both sides | `t` to `a` | `a += 1` |
-| one side untagged (world geometry, slot 0) | `t/2` to the tagged slot, `t/2` to slot 0 | tagged slot `+= 1`, slot 0 `+= 1` |
-| both untagged | `t` to slot 0 | slot 0 `+= 1` |
-
-In other words: the time always follows the two *slots* that produced the pair, 50/50 unless both
-ends are the same body slot. The world bucket (slot 0) absorbs its half and is filtered out of the
-per-sub-level report, so a sub-level that spends half its contacts against terrain genuinely shows
-half the pair cost.
-
-A global `TOTAL_PAIRS` counter also increments once per pair. The per-slot counters are double
-counted by construction (each pair credits both endpoints), so the total is only available from
-`take_total_pairs()`.
-
-`pair_guard` is an RAII guard **on purpose**: the pair loop has early `return`s and a labelled
-`break 'emit_events`, so "time it, then add at the end of the closure" would silently lose samples.
-Drop always runs.
-
-The parameter is `&RigidBodySet` while the call site holds `&mut RigidBodySet`; the automatic
-reborrow is what makes that compile without `&*`.
-
-Do **not** add the same guard to `compute_intersections`: sensor intersections are not part of the
-sub-level physics load and would pollute the numbers.
-
-### Solver (per island)
-
-```rust
-// src/pipeline/physics_pipeline.rs, parallel velocity solve closure
-let _profile_island = crate::profiling::island_guard(islands, island_id, &*bodies);
-```
-
-`island_guard` snapshots the island's tagged slots at construction (it does **not** keep borrowing
-`bodies`), so the later `solver.init_and_solve(…, bodies, …)` mutable borrow is still fine.
-On drop it splits the elapsed time evenly across the island's distinct tagged bodies:
-
-```text
-share = elapsed / distinct_tagged_bodies
-solver_ns[slot] += share            (for the first 16 tagged slots)
-island_max[slot] = max(island_max[slot], island_body_count)
-```
-
-Slot 0 is excluded from the divisor: a sub-level resting on the ground must not have its share
-diluted by the static world body. `island_max` uses `fetch_max`, so it reports the largest island the
-sub-level was part of during the tick.
-
-Sable always builds with `features = ["parallel"]`, so the `#[cfg(not(feature = "parallel"))]` branch
-is dead for our use case. If you need serial builds, insert the same line in that branch (before
-`self.solvers[..].init_and_solve`).
-
-## Readers
-
-| Function | Behaviour |
-|---|---|
-| `take()` | swaps every slot to 0 and returns the non-empty ones (see `reset()`) |
-| `take_filtered(owner)` | same, but only for slots matching the predicate. `sable_rapier` uses it to consume only the current scene's slots |
-| `take_total_pairs()` | swap-and-read of the global pair counter |
-| `reset()` | zeroes everything without allocating |
-
-All readers are `O(MAX_SLOTS)` (65,536 relaxed swaps, tens of microseconds), called once per game
-tick by the host — never from inside the physics step.
-
-## Requirements and notes
-
-- **`profiler` feature.** The global stage timings (`step`, broad phase, narrow phase, islands,
-  solver, CCD) come from Rapier's own `Counters`, whose `Timer` methods are no-ops without that
-  feature. `sable_rapier` enables it in its `Cargo.toml`.
-- **`alloc_prelude`.** The module starts with `use crate::alloc_prelude::*;` because Rapier is
-  `no_std`-capable and `Vec` is not in scope by default.
-- **Overhead.** Enabled: two `Instant::now()` calls plus two relaxed `fetch_add`s per collider pair,
-  and one clock pair per island. Disabled: a single relaxed `AtomicBool::load` per sample point.
-- **Unit test.** `attributes_time_to_body_slots` steps two tagged, overlapping balls through a real
-  `PhysicsPipeline` and asserts that both slots report pairs, narrow-phase time, solver time and a
-  shared island — i.e. it exercises the attribution, not just the arithmetic.
+- `attributes_time_to_body_slots` steps two overlapping balls and checks both slots' pair counts
+  and narrow-phase timings, the combined solver time and the island size.
+- `large_island_credits_every_tag_and_preserves_elapsed_time` splits 1,003 ns among 32 tagged
+  members of a 33-body island. It checks every share, the exact sum, the full island size and
+  the exclusion of slot 0.

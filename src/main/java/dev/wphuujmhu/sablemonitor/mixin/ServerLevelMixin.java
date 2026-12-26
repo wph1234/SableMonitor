@@ -12,9 +12,6 @@ import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.storage.WritableLevelData;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.function.Supplier;
 
@@ -31,11 +28,6 @@ public abstract class ServerLevelMixin extends Level implements SubLevelLoaderHo
     @Unique
     private SubLevelLoader sableMonitor$createSubLevelLoader() {
         return new SubLevelLoader((ServerLevel) ((Object) this));
-    }
-
-    @Inject(method = "<init>", at = @At("TAIL"))
-    private void sableMonitor$init(final CallbackInfo ci) {
-
     }
 
     public SubLevelLoader sableMonitor$getSubLevelLoader() {

@@ -3,8 +3,8 @@
 SableMonitor 本身以 MIT 发布（见 `LICENSE`）。但**发布物**（尤其是 `sable_rapier_*.dll`
 这个原生库）包含或静态链接了下面这些第三方作品，它们各有自己的许可。
 
-> The prebuilt `sable_rapier_*.dll` release attachment is **not** MIT: it is a modified
-> build of third-party code. See sections 1–3 below.
+> The `sable_rapier_*.dll` bundled in the JAR and distributed separately contains modified
+> third-party code under the licenses described in sections 1–3.
 
 ---
 
@@ -17,16 +17,15 @@ SableMonitor 本身以 MIT 发布（见 `LICENSE`）。但**发布物**（尤其
 
 **What we redistribute.** `sable_rapier_<arch>_<os>.dll` is a **modified build** of Sable's own
 `sable_rapier` native crate. It is compiled from the source of Sable tag
-`mc1.21.1-2.0.6-neoforge` with the instrumentation patches in `native/` applied:
+`mc1.21.1-2.0.6-neoforge` with the instrumentation patches in `native/` applied.
 
-- `native/sable_rapier/PATCH.md` — what was changed and why
-- `native/patches/sable-rapier-profiling.patch` — the exact diff
-- `native/README.md` — build steps, toolchain and dependency pinning
+- [Sable patch notes](native/sable_rapier/PATCH.md) and [source diff](native/patches/sable-rapier-profiling.patch)
+- [Pinned sources and toolchain](native/README.md) and [build instructions](native/BUILD.md)
 
-**Modifications** (so anyone receiving the binary knows what changed): added per-sub-level
-profiling slots, a tick-scoped profiling window, two extra JNI exports
-(`NativePhysicsProfile.setEnabled0` / `takeProfile0`), and switched `rapier3d` to a locally
-patched path dependency that enables the `profiler` feature.
+**Modifications.** We added per-sub-level profiling slots, per-scene tick snapshots and two
+JNI exports (`NativePhysicsProfile.setEnabled0` and `takeProfile0`). Each snapshot captures the
+runtime IDs of sampled bodies. Slots are cleared before reuse. The build uses a locally patched
+`rapier3d` with the `profiler` feature and a vendored dependency directory.
 
 **What we do not redistribute.** Sable itself (the mod jar) is *not* bundled. Users install
 Sable separately; SableMonitor refuses to load unless Sable 2.0.6 is present
@@ -45,37 +44,43 @@ required by the "Notices" section of PolyForm Shield 1.0.0. Sable's license cont
 
 - **rapier** — <https://github.com/dimforge/rapier>; the fork used here is
   <https://github.com/ryanhcode/rapier> at commit `38e92f1`
-- **parry**, **nalgebra**, **simba**, **glam** — same authors, also Apache-2.0
+- **parry**, **nalgebra**, **simba** — also Apache-2.0
 - Copyright © Dimforge and contributors
 - License: **Apache License 2.0** — full text in `licenses/Apache-2.0.txt`
 
-**Modifications.** We changed Rapier's source (`native/patches/rapier-profiling.patch`):
+**Modifications.** The [Rapier patch notes](native/rapier/PATCH.md) and
+[source diff](native/patches/rapier-profiling.patch) document the following changes.
 
-- added `src/profiling.rs` (slot table, `PairGuard`, `IslandGuard`, `take*()`)
-- `src/lib.rs`: `pub mod profiling;`
-- `src/geometry/narrow_phase.rs`: per-collider-pair timer in `compute_contacts`
-- `src/pipeline/physics_pipeline.rs`: per-island solver timer
+- Added `src/profiling.rs` with the slot table, timers, counter accessors and tests.
+- Exported the profiling module from `src/lib.rs`.
+- Instrumented collider pairs in `src/geometry/narrow_phase.rs` in `NarrowPhase::compute_contacts`.
+- Instrumented `IslandSolver::init_and_solve` in `src/dynamics/solver/island_solver.rs` with a
+  reusable buffer to share each solve's elapsed time among all tagged bodies.
 
-Every changed site is marked with `>>> SableMonitor >>>` … `<<< SableMonitor <<<` comments, as
-required by Apache-2.0 §4(b) ("prominent notices stating that You changed the files"). This
-notice also serves as the required statement of modification.
+This notice identifies the Rapier source files modified by Sable Monitor. See Apache-2.0 §4(b)
+("prominent notices stating that You changed the files").
 
 ## 3. Rust crates statically linked into the DLL
 
-The DLL statically links the crates listed in `Cargo.lock` (170 crates, vendored under
-`.native-src/.../vendor/` at build time, not part of this repository). License distribution:
+The patched `Cargo.lock` lists 170 registry packages, including development dependencies.
+The build vendors them under `.native-src/sable/sable_rapier/src/main/rust/vendor/`.
+The table below summarizes that set. The [generated crate list](#31-crate-list) covers the
+release dependencies separately.
 
 | License expression | Crates |
 |---|---|
-| MIT OR Apache-2.0 (+ variants) | 133 |
+| MIT OR Apache-2.0 (+ variants) | 130 |
 | MIT only | 16 |
 | Apache-2.0 only | 8 |
-| Unlicense OR MIT | 8 |
+| Unlicense OR MIT (+ variants) | 6 |
 | Zlib OR Apache-2.0 OR MIT | 3 |
 | Zlib only | 2 |
 | MPL-2.0 | 2 (`colored` 1.9.4, `colored` 2.2.0) |
 | BSD-2-Clause OR Apache-2.0 OR MIT | 2 |
 | (MIT OR Apache-2.0) AND Unicode-3.0 | 1 (`unicode-ident`) |
+
+[`glam`](https://github.com/bitshifter/glam-rs) by Cameron Hart is included in the
+`MIT OR Apache-2.0` group.
 
 For all MIT / Apache-2.0 / Zlib / BSD-2 / Unlicense crates the obligations are satisfied by
 reproducing the license text (`licenses/Apache-2.0.txt`, `licenses/Zlib.txt`, and the MIT text

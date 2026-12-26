@@ -18,8 +18,8 @@
 //!   split 50/50 between them (including the untagged slot `0`); when both belong to the same slot
 //!   the whole cost goes to it. The pair is counted for every slot involved, so a sub-level resting
 //!   on the ground still reports that pair.
-//! * **solver** — one guarded region per island solve in `PhysicsPipeline::step`
-//!   (`solvers.par_iter_mut()`), split evenly among the island's tagged bodies.
+//! * **solver** — one guarded region in `IslandSolver::init_and_solve`, split evenly among
+//!   all tagged bodies in that solve. Each solver reuses its own slot buffer.
 //!
 //! Timers are only taken when profiling is enabled, and accumulation is done with relaxed atomics
 //! into fixed-size slot arrays, so the parallel (rayon) code paths never lock.
@@ -38,8 +38,8 @@
 
 use crate::alloc_prelude::*;
 use crate::dynamics::{IslandManager, RigidBodyHandle, RigidBodySet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Maximum number of distinct bodies that can be tracked simultaneously.
@@ -47,12 +47,6 @@ use std::time::Instant;
 /// Slot `0` is reserved for "untagged" work, so hosts should start allocating at `1`... but
 /// `0` is also a perfectly fine slot for a real body, it just shares the bucket with the world.
 pub const MAX_SLOTS: usize = 1 << 16;
-
-/// Maximum number of distinct bodies an island solve is split across.
-///
-/// Islands bigger than this still get their time divided by the real member count; only the
-/// first `MAX_ISLAND_TAGS` tagged bodies are credited.
-const MAX_ISLAND_TAGS: usize = 16;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static TOTAL_PAIRS: AtomicU32 = AtomicU32::new(0);
@@ -135,6 +129,29 @@ pub fn take() -> Vec<SlotSample> {
     take_filtered(|_| true)
 }
 
+/// Drains one slot after its physics workers have finished. The owner must drain it
+/// before returning the slot to the pool, even if sampling has since been disabled.
+pub fn take_slot(slot: u32) -> Option<SlotSample> {
+    let s = STORE.get()?;
+    let i = slot as usize;
+    if i >= MAX_SLOTS
+        || (s.narrow_ns[i].load(Ordering::Relaxed) == 0
+            && s.solver_ns[i].load(Ordering::Relaxed) == 0
+            && s.pairs[i].load(Ordering::Relaxed) == 0
+            && s.island_max[i].load(Ordering::Relaxed) == 0)
+    {
+        return None;
+    }
+
+    Some(SlotSample {
+        slot,
+        narrow_ns: s.narrow_ns[i].swap(0, Ordering::Relaxed),
+        solver_ns: s.solver_ns[i].swap(0, Ordering::Relaxed),
+        pairs: s.pairs[i].swap(0, Ordering::Relaxed),
+        island_max: s.island_max[i].swap(0, Ordering::Relaxed),
+    })
+}
+
 /// Reads and clears only the slots accepted by `owner`, leaving every other slot untouched.
 ///
 /// This is what lets several `PhysicsScene`s share one sample table: each scene consumes its own
@@ -143,42 +160,10 @@ pub fn take_filtered<F>(owner: F) -> Vec<SlotSample>
 where
     F: Fn(u32) -> bool,
 {
-    let s = store();
-    let mut out = Vec::new();
-
-    for i in 0..MAX_SLOTS {
-        // Cheap early-out: nothing has ever been recorded for this slot.
-        if s.narrow_ns[i].load(Ordering::Relaxed) == 0
-            && s.solver_ns[i].load(Ordering::Relaxed) == 0
-            && s.pairs[i].load(Ordering::Relaxed) == 0
-            && s.island_max[i].load(Ordering::Relaxed) == 0
-        {
-            continue;
-        }
-
-        if !owner(i as u32) {
-            continue;
-        }
-
-        let narrow = s.narrow_ns[i].swap(0, Ordering::Relaxed);
-        let solver = s.solver_ns[i].swap(0, Ordering::Relaxed);
-        let pairs = s.pairs[i].swap(0, Ordering::Relaxed);
-        let island = s.island_max[i].swap(0, Ordering::Relaxed);
-
-        if narrow == 0 && solver == 0 && pairs == 0 && island == 0 {
-            continue;
-        }
-
-        out.push(SlotSample {
-            slot: i as u32,
-            narrow_ns: narrow,
-            solver_ns: solver,
-            pairs,
-            island_max: island,
-        });
-    }
-
-    out
+    (0..MAX_SLOTS as u32)
+        .filter(|&slot| owner(slot))
+        .filter_map(take_slot)
+        .collect()
 }
 
 /// Reads **and clears** the number of collider pairs evaluated since the last call.
@@ -267,90 +252,61 @@ pub fn pair_guard(
     }
 }
 
-/// RAII timer for one island solve in `PhysicsPipeline::step`.
-///
-/// The island's duration is divided evenly between its tagged bodies, which is the least
-/// arbitrary split available: the solver cost of an island is driven by its constraint rows, and
-/// every body in an island contributes at least one.
-pub struct IslandGuard {
-    start: Option<Instant>,
-    tags: [u32; MAX_ISLAND_TAGS],
-    filled: usize,
-    /// Number of *distinct* tagged bodies in the island (may exceed `filled`).
-    divisor: u32,
+/// Borrows the solver's scratch buffer so the solve can still mutate the bodies.
+pub(crate) struct IslandGuard<'a> {
+    start: Instant,
+    tags: &'a [u32],
     island_len: u32,
 }
 
-impl Drop for IslandGuard {
+impl Drop for IslandGuard<'_> {
     fn drop(&mut self) {
-        let Some(start) = self.start else {
-            return;
-        };
-
-        let ns = start.elapsed().as_nanos() as u64;
-        let divisor = self.divisor.max(1) as u64;
-        let share = ns / divisor;
-
-        let s = store();
-
-        for i in 0..self.filled {
-            let slot = self.tags[i] as usize;
-            s.solver_ns[slot].fetch_add(share, Ordering::Relaxed);
-            s.island_max[slot].fetch_max(self.island_len, Ordering::Relaxed);
-        }
+        let ns = self.start.elapsed().as_nanos() as u64;
+        record_island(store(), self.tags, self.island_len, ns);
     }
 }
 
-/// Starts timing one island solve.
-///
-/// `island_id` is the value taken from `islands.active_islands()[island_awake_id]`.
+fn record_island(s: &Store, tags: &[u32], island_len: u32, ns: u64) {
+    let count = tags.len() as u64;
+    let share = ns / count;
+    let remainder = (ns % count) as usize;
+    for (i, &slot) in tags.iter().enumerate() {
+        // Assign leftover whole nanoseconds too, so the shares sum to the measured time.
+        let credit = share + u64::from(i < remainder);
+        s.solver_ns[slot as usize].fetch_add(credit, Ordering::Relaxed);
+        s.island_max[slot as usize].fetch_max(island_len, Ordering::Relaxed);
+    }
+}
+
+/// Sable assigns one unique nonzero slot per sub-level body. Each member occurs once.
 #[inline]
-pub fn island_guard(
+pub(crate) fn island_guard<'a>(
     islands: &IslandManager,
     island_id: usize,
     bodies: &RigidBodySet,
-) -> IslandGuard {
+    tags: &'a mut Vec<u32>,
+) -> Option<IslandGuard<'a>> {
     if !is_enabled() {
-        return IslandGuard {
-            start: None,
-            tags: [0; MAX_ISLAND_TAGS],
-            filled: 0,
-            divisor: 0,
-            island_len: 0,
-        };
+        return None;
     }
 
-    let island = islands.island(island_id);
-    let members = island.bodies();
-
-    let mut tags = [0u32; MAX_ISLAND_TAGS];
-    let mut filled = 0usize;
-    let mut divisor = 0u32;
-
+    let members = islands.island(island_id).bodies();
+    tags.clear();
     for handle in members {
         let slot = slot_of(bodies, Some(*handle));
-
-        // Slot 0 is the "world" bucket: it is reported by the global counters already, so it is
-        // not a divisor here (otherwise a ground contact would dilute every island's share).
-        if slot == 0 {
-            continue;
-        }
-
-        divisor += 1;
-
-        if filled < MAX_ISLAND_TAGS && !tags[..filled].contains(&slot) {
-            tags[filled] = slot;
-            filled += 1;
+        if slot != 0 {
+            tags.push(slot);
         }
     }
 
-    IslandGuard {
-        start: Some(Instant::now()),
+    if tags.is_empty() {
+        return None;
+    }
+    Some(IslandGuard {
+        start: Instant::now(),
         tags,
-        filled,
-        divisor,
         island_len: members.len() as u32,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -363,6 +319,22 @@ mod test {
     use crate::geometry::{ColliderBuilder, ColliderSet, DefaultBroadPhase, NarrowPhase};
     use crate::math::Vector;
     use crate::pipeline::PhysicsPipeline;
+
+    #[test]
+    fn large_island_credits_every_tag_and_preserves_elapsed_time() {
+        let s = Store::new();
+        let tags: Vec<u32> = (1..=32).collect();
+        record_island(&s, &tags, 33, 1003);
+        let mut total = 0;
+        for slot in 1..=32 {
+            let credit = s.solver_ns[slot].load(Ordering::Relaxed);
+            assert!((31..=32).contains(&credit));
+            assert_eq!(s.island_max[slot].load(Ordering::Relaxed), 33);
+            total += credit;
+        }
+        assert_eq!(total, 1003);
+        assert_eq!(s.solver_ns[0].load(Ordering::Relaxed), 0);
+    }
 
     /// Two overlapping, tagged dynamic bodies must show up with narrow-phase time, solver time and
     /// contact pairs, and must be reported as sharing an island.
@@ -415,8 +387,14 @@ mod test {
         set_enabled(false);
         reset();
 
-        let one = samples.iter().find(|s| s.slot == 1).expect("slot 1 sampled");
-        let two = samples.iter().find(|s| s.slot == 2).expect("slot 2 sampled");
+        let one = samples
+            .iter()
+            .find(|s| s.slot == 1)
+            .expect("slot 1 sampled");
+        let two = samples
+            .iter()
+            .find(|s| s.slot == 2)
+            .expect("slot 2 sampled");
 
         assert!(one.pairs > 0, "slot 1 should have contact pairs");
         assert!(two.pairs > 0, "slot 2 should have contact pairs");
