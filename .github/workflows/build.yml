@@ -30,17 +30,6 @@ jobs:
           rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
           rustup default $env:RUST_TOOLCHAIN
 
-      - name: Cache cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            .native-src/sable/sable_rapier/src/main/rust/target
-          key: cargo-${{ runner.os }}-${{ env.SABLE_TAG }}-${{ env.RAPIER_REV }}-${{ hashFiles('native/patches/*.patch', 'native/tools/*.py') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-${{ env.SABLE_TAG }}-${{ env.RAPIER_REV }}-
-
       - name: Check out Sable and Rapier
         shell: bash
         run: |
@@ -51,6 +40,18 @@ jobs:
           git clone --branch "${SABLE_TAG}" --depth 1 https://github.com/ryanhcode/sable .native-src/sable
           git clone https://github.com/ryanhcode/rapier .native-src/rapier
           git -C .native-src/rapier checkout "${RAPIER_REV}"
+
+      # Restoring target/ before git clone would make .native-src/sable nonempty.
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            .native-src/sable/sable_rapier/src/main/rust/target
+          key: cargo-${{ runner.os }}-${{ env.SABLE_TAG }}-${{ env.RAPIER_REV }}-${{ hashFiles('native/patches/*.patch', 'native/tools/*.py') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ env.SABLE_TAG }}-${{ env.RAPIER_REV }}-
 
       - name: Apply patches
         shell: bash
